@@ -214,6 +214,9 @@ md-fab.mobile{position:fixed;right:16px;bottom:16px;display:none}
         <md-icon-button id="clearq" style="visibility:hidden" aria-label="Clear"><md-icon>close</md-icon></md-icon-button>
       </label>
       <md-icon-button aria-label="Refresh" title="Refresh" onclick="load()"><md-icon>refresh</md-icon></md-icon-button>
+      <form method="post" action="/logout" style="display:contents">
+        <md-icon-button type="submit" aria-label="Sign out" title="Sign out"><md-icon>logout</md-icon></md-icon-button>
+      </form>
     </div>
 
     <div class="content">
@@ -292,6 +295,7 @@ function openFiles(){ $('#file').click(); }
 
 async function load(){
   const r = await fetch('/api/gifs');
+  if (r.status === 401) return location.href = '/login';
   gifs = await r.json();
   render();
 }

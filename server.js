@@ -24,19 +24,32 @@ function save() {
   saveTimer = setTimeout(() => fs.writeFile(DB_FILE, JSON.stringify(db), () => {}), 500);
 }
 
-// ---- auth (HTTP Basic, fixed credentials) ----
+// ---- auth: fixed credentials, signed session cookie (30 days) ----
+const SESSION_DAYS = 30;
+// Key derives from the credentials: survives restarts, and changing the password logs everyone out.
+const SESSION_KEY = crypto.createHash('sha256').update(`gifs-session:${ADMIN_USER}:${ADMIN_PASS}`).digest();
 function safeEq(a, b) {
-  const x = Buffer.from(a), y = Buffer.from(b);
+  const x = Buffer.from(String(a)), y = Buffer.from(String(b));
   return x.length === y.length && crypto.timingSafeEqual(x, y);
 }
-function auth(req, res, next) {
-  const [type, val] = (req.headers.authorization || '').split(' ');
-  if (type === 'Basic' && val) {
-    const [u, ...p] = Buffer.from(val, 'base64').toString().split(':');
-    if (safeEq(u, ADMIN_USER) && safeEq(p.join(':'), ADMIN_PASS)) return next();
+const sign = exp => crypto.createHmac('sha256', SESSION_KEY).update(String(exp)).digest('base64url');
+function readCookie(req, name) {
+  for (const part of (req.headers.cookie || '').split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === name) return decodeURIComponent(v.join('='));
   }
-  res.set('WWW-Authenticate', 'Basic realm="gif admin"').status(401).send('Auth required');
 }
+function loggedIn(req) {
+  const [exp, sig] = (readCookie(req, 'gifs_session') || '').split('.');
+  return exp && sig && Number(exp) > Date.now() && safeEq(sig, sign(exp));
+}
+function auth(req, res, next) {
+  if (loggedIn(req)) return next();
+  if (req.path.startsWith('/api') || req.originalUrl.startsWith('/api')) return res.status(401).json({ error: 'login required' });
+  res.redirect('/login');
+}
+// naive brute-force brake: per-IP failure counter
+const fails = new Map();
 
 // ---- classify who loaded a gif ----
 const BOTS = [
@@ -75,6 +88,25 @@ app.get('/g/:file', (req, res) => {
 });
 
 app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'home.html')));
+
+// ---- login / logout ----
+app.get('/login', (req, res) => loggedIn(req) ? res.redirect('/admin/') : res.sendFile(path.join(__dirname, 'login.html')));
+app.post('/login', express.urlencoded({ extended: false }), (req, res) => {
+  const ip = req.ip, f = fails.get(ip) || { n: 0, t: 0 };
+  if (f.n >= 10 && Date.now() - f.t < 15 * 60e3) return res.redirect('/login?e=locked');
+  const { username = '', password = '' } = req.body || {};
+  if (safeEq(username, ADMIN_USER) && safeEq(password, ADMIN_PASS)) {
+    fails.delete(ip);
+    const exp = Date.now() + SESSION_DAYS * 864e5;
+    res.cookie('gifs_session', `${exp}.${sign(exp)}`, {
+      httpOnly: true, sameSite: 'lax', secure: req.secure, maxAge: SESSION_DAYS * 864e5, path: '/',
+    });
+    return res.redirect('/admin/');
+  }
+  fails.set(ip, { n: f.n + 1, t: Date.now() });
+  res.redirect('/login?e=1');
+});
+app.post('/logout', (req, res) => { res.clearCookie('gifs_session', { path: '/' }); res.redirect('/login'); });
 
 // ---- admin ----
 app.use('/admin', auth, express.static(path.join(__dirname, 'public')));
