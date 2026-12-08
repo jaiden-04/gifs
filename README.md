@@ -10,8 +10,11 @@ Private GIF host with a Material 3 admin panel.
 
 ```sh
 npm install
-ADMIN_USER=you ADMIN_PASS=secret npm start
+cp .env.example .env   # then edit it
+npm start
 ```
+
+Settings go in `.env` in the project root (next to `server.js`). It is git-ignored. Real environment variables also work.
 
 | Env var | Default |
 |---|---|
