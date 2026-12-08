@@ -7,6 +7,11 @@ const fs = require('fs');
 const path = require('path');
 
 // ================= config =================
+// Load .env from next to this file, however the server was started (npm start, node server.js,
+// a Docker CMD, a hosting panel...). Variables already set in the real environment win.
+const ENV_FILE = path.join(__dirname, '.env');
+let envLoaded = false;
+try { process.loadEnvFile(ENV_FILE); envLoaded = true; } catch {}
 const PORT = Number(process.env.PORT) || 3000;
 const ADMIN_USER = process.env.ADMIN_USER || '';
 const ADMIN_PASS = process.env.ADMIN_PASS || '';
@@ -19,9 +24,18 @@ const PUBLIC_ORIGIN = new URL(PUBLIC_URL).origin;
 // anyone forge their IP and dodge the login lockout.
 const TRUST_PROXY = process.env.TRUST_PROXY || 'loopback, linklocal, uniquelocal';
 
-if (!ADMIN_USER || !ADMIN_PASS || ADMIN_PASS === 'changeme' || ADMIN_PASS.length < 12) {
-  console.error('Refusing to start: set ADMIN_USER and ADMIN_PASS (12+ characters, not "changeme") in .env');
-  process.exit(1);
+{
+  const problem =
+    !ADMIN_USER ? 'ADMIN_USER is not set' :
+    !ADMIN_PASS ? 'ADMIN_PASS is not set' :
+    ADMIN_PASS === 'changeme' ? 'ADMIN_PASS is still "changeme"' :
+    ADMIN_PASS.length < 12 ? `ADMIN_PASS is only ${ADMIN_PASS.length} characters as read (needs 12+). ` +
+      'If it contains #, wrap it in single quotes in .env, since # starts a comment' : '';
+  if (problem) {
+    console.error(`Refusing to start: ${problem}.`);
+    console.error(envLoaded ? `(read ${ENV_FILE})` : `(no .env found at ${ENV_FILE}, and not set in the environment either)`);
+    process.exit(1);
+  }
 }
 
 const DATA_DIR = path.join(__dirname, 'data');
