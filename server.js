@@ -109,11 +109,16 @@ function auth(req, res, next) {
 // (SameSite=Lax already blocks other sites, but not sibling subdomains of jaidn.uk.)
 function sameOrigin(req, res, next) {
   if (['GET', 'HEAD', 'OPTIONS'].includes(req.method)) return next();
-  const origin = req.headers.origin || req.headers.referer || '';
+  // 1) Modern browsers say outright where a request came from; pages can't forge this header.
+  const site = req.headers['sec-fetch-site'];
+  if (site) return site === 'same-origin' ? next() : res.status(403).type('text/plain').send('Cross-origin request blocked');
+  // 2) Older browsers: fall back to Origin, then Referer ("null" or missing = reject).
   let u = null;
-  try { u = new URL(origin); } catch {}
+  for (const h of [req.headers.origin, req.headers.referer]) {
+    if (h && h !== 'null') { try { u = new URL(h); break; } catch {} }
+  }
   if (u && (u.host === req.headers.host || u.origin === PUBLIC_ORIGIN)) return next();
-  res.status(403).send('Cross-origin request blocked');
+  res.status(403).type('text/plain').send('Cross-origin request blocked');
 }
 
 // Brute-force brake: per IP, plus a global ceiling so a botnet rotating IPs still crawls.
@@ -160,7 +165,7 @@ app.set('trust proxy', TRUST_PROXY);
 app.use((req, res, next) => {
   res.set({
     'X-Content-Type-Options': 'nosniff',
-    'Referrer-Policy': 'no-referrer',
+    'Referrer-Policy': 'same-origin',
     'X-Frame-Options': 'DENY',
     'Cross-Origin-Opener-Policy': 'same-origin',
     'Permissions-Policy': 'camera=(), microphone=(), geolocation=(), interest-cohort=()',
