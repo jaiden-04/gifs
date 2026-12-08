@@ -9,12 +9,8 @@
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:opsz,wght@6..144,1..1000&display=swap">
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block">
-<script type="importmap">{ "imports": { "@material/web/": "https://esm.run/@material/web/" } }</script>
-<script type="module">
-  import '@material/web/all.js';
-  import { styles as typescaleStyles } from '@material/web/typography/md-typescale-styles.js';
-  document.adoptedStyleSheets.push(typescaleStyles.styleSheet);
-</script>
+<script type="module" src="/static/m3.js"></script>
+<script src="/static/login.js" defer></script>
 <style>
 :root{
   color-scheme:light dark;
@@ -77,19 +73,5 @@ md-outlined-text-field{width:100%}
     <div class="row"><md-filled-button type="submit">Sign in</md-filled-button></div>
   </form>
 </main>
-<script>
-const e = new URLSearchParams(location.search).get('e');
-if (e) {
-  document.getElementById('errText').textContent = e === 'locked'
-    ? 'Too many attempts. Try again in 15 minutes.'
-    : 'Wrong username or password.';
-  document.getElementById('err').classList.add('show');
-}
-customElements.whenDefined('md-icon-button').then(() => {
-  const eye = document.getElementById('eye'), pw = document.querySelector('[name=password]');
-  eye.addEventListener('click', () => { pw.type = eye.selected ? 'text' : 'password'; });
-  document.querySelector('[name=username]').focus();
-});
-</script>
 </body>
 </html>

@@ -1,15 +1,22 @@
 {
   "name": "gif-host",
   "version": "1.0.0",
-  "engines": { "node": ">=22.9" },
+  "engines": {
+    "node": ">=22.9"
+  },
   "description": "Private GIF hosting with admin panel and embed stats",
   "main": "server.js",
   "scripts": {
-    "start": "node --env-file-if-exists=.env server.js"
+    "start": "node --env-file-if-exists=.env server.js",
+    "build": "esbuild build/m3.js --bundle --minify --format=esm --legal-comments=none --outfile=static/m3.js"
   },
   "dependencies": {
     "express": "^4.21.2",
     "multer": "^1.4.5-lts.1",
     "sharp": "^0.35.6"
+  },
+  "devDependencies": {
+    "@material/web": "^2.5.0",
+    "esbuild": "^0.28.2"
   }
 }
