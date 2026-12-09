@@ -1,0 +1,106 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Analytics · gifs.jaidn.uk</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Google+Sans+Flex:opsz,wght@6..144,1..1000&family=Google+Sans+Code&family=Roboto:wght@400;500&display=swap">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Material+Symbols+Rounded:opsz,wght,FILL,GRAD@20..48,100..700,0..1,-50..200&display=block">
+<link rel="stylesheet" href="admin.css">
+<link rel="stylesheet" href="analytics.css">
+<script type="module" src="/static/m3.js"></script>
+<script src="analytics.js" defer></script>
+</head>
+<body>
+<div class="shell">
+  <nav class="rail">
+    <div class="logo"><span class="ms fill">gif_box</span></div>
+    <a class="rail-item" href="./">
+      <span class="pill"><md-ripple></md-ripple><span class="ms">photo_library</span></span>Library</a>
+    <a class="rail-item active" href="analytics.html" aria-current="page">
+      <span class="pill"><md-ripple></md-ripple><span class="ms">monitoring</span></span>Analytics</a>
+    <a class="rail-item" href="/" target="_blank">
+      <span class="pill"><md-ripple></md-ripple><span class="ms">public</span></span>Site</a>
+  </nav>
+
+  <div class="pane">
+    <div class="topbar">
+      <md-icon-button class="back" href="./" aria-label="Back to library"><md-icon>arrow_back</md-icon></md-icon-button>
+      <h1 class="md-typescale-title-large">Analytics</h1>
+      <md-chip-set id="range" aria-label="Date range">
+        <md-filter-chip label="7 days" data-days="7"></md-filter-chip>
+        <md-filter-chip label="30 days" data-days="30" selected></md-filter-chip>
+        <md-filter-chip label="90 days" data-days="90"></md-filter-chip>
+        <md-filter-chip label="12 months" data-days="365"></md-filter-chip>
+      </md-chip-set>
+      <md-icon-button id="refresh" aria-label="Refresh" title="Refresh"><md-icon>refresh</md-icon></md-icon-button>
+      <form method="post" action="/logout" style="display:contents">
+        <md-icon-button type="submit" aria-label="Sign out" title="Sign out"><md-icon>logout</md-icon></md-icon-button>
+      </form>
+    </div>
+    <md-linear-progress id="loading" indeterminate></md-linear-progress>
+
+    <div class="content">
+      <div class="stats kpis" id="kpis"></div>
+
+      <section class="panel wide">
+        <div class="panel-h">
+          <div>
+            <h2 class="md-typescale-title-large">Usage over time</h2>
+            <div class="sub md-typescale-body-medium" id="tsSub"></div>
+          </div>
+          <md-chip-set id="metric" aria-label="Measure">
+            <md-filter-chip label="Loads" data-m="n" selected></md-filter-chip>
+            <md-filter-chip label="Visitors" data-m="u"></md-filter-chip>
+            <md-filter-chip label="Data served" data-m="bytes"></md-filter-chip>
+          </md-chip-set>
+        </div>
+        <div class="chart" id="ts"></div>
+        <div class="panel-f">
+          <md-text-button id="tsTableBtn"><md-icon slot="icon">table</md-icon>Show as table</md-text-button>
+        </div>
+        <div class="tablewrap" id="tsTable" hidden></div>
+      </section>
+
+      <div class="cols">
+        <section class="panel">
+          <div class="panel-h"><div>
+            <h2 class="md-typescale-title-large">Last 48 hours</h2>
+            <div class="sub md-typescale-body-medium">Loads per hour, your local time</div>
+          </div></div>
+          <div class="chart short" id="hours"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-h"><div>
+            <h2 class="md-typescale-title-large">When GIFs get loaded</h2>
+            <div class="sub md-typescale-body-medium" id="heatSub">Day of week × hour, your local time</div>
+          </div></div>
+          <div class="heat" id="heat"></div>
+        </section>
+      </div>
+
+      <div class="cols">
+        <section class="panel">
+          <div class="panel-h"><div>
+            <h2 class="md-typescale-title-large">Where loads come from</h2>
+            <div class="sub md-typescale-body-medium">Apps and sites embedding your GIFs</div>
+          </div></div>
+          <div class="hbars" id="sources"></div>
+        </section>
+        <section class="panel">
+          <div class="panel-h"><div>
+            <h2 class="md-typescale-title-large">Top GIFs</h2>
+            <div class="sub md-typescale-body-medium">Most loaded in this period</div>
+          </div></div>
+          <md-list id="top"></md-list>
+        </section>
+      </div>
+    </div>
+  </div>
+</div>
+<div id="tip" class="tip md-typescale-body-small" role="tooltip"></div>
+<div id="snack" class="md-typescale-body-medium" role="status"></div>
+</body>
+</html>

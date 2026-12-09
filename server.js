@@ -2,9 +2,14 @@
 const express = require('express');
 const multer = require('multer');
 const sharp = require('sharp');
+// libvips keeps a cache of decoded images/operations (~50 MB by default) that shows up as slowly
+// growing RSS. Uploads are one-offs, so caching buys nothing here. One thread also limits native fragmentation.
+sharp.cache(false);
+sharp.concurrency(1);
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const zlib = require('zlib');
 
 // ================= config =================
 // Load .env from next to this file, however the server was started (npm start, node server.js,
@@ -48,22 +53,40 @@ const ID_RE = /^[a-f0-9]{16}$|^[a-f0-9]{10}$/; // new ids are 16 hex; 10 hex kep
 
 // ================= storage =================
 // Null-prototype map: keys like "__proto__" / "constructor" can never resolve to anything.
-let db = { gifs: Object.create(null) };
+let db = { gifs: Object.create(null), stats: { hours: Object.create(null), days: Object.create(null) } };
+const DAY_RE = /^\d{4}-\d{2}-\d{2}$/, HOUR_RE = /^\d{6,7}$/;
+const nullMap = (o, keyRe) => { const m = Object.create(null); for (const [k, v] of Object.entries(o || {})) if (!keyRe || keyRe.test(k)) m[k] = v; return m; };
 try {
   const raw = JSON.parse(fs.readFileSync(DB_FILE, 'utf8'));
   for (const [k, v] of Object.entries(raw.gifs || {})) if (ID_RE.test(k)) db.gifs[k] = v;
+  db.stats.hours = nullMap(raw.stats?.hours, HOUR_RE);
+  for (const [k, v] of Object.entries(raw.stats?.days || {})) if (DAY_RE.test(k))
+    db.stats.days[k] = { n: v.n || 0, bytes: v.bytes || 0, u: v.u || 0, src: nullMap(v.src), gifs: nullMap(v.gifs, ID_RE) };
 } catch {}
 const getGif = id => (typeof id === 'string' && ID_RE.test(id) && Object.hasOwn(db.gifs, id)) ? db.gifs[id] : null;
 
-let saveTimer = null;
+// Throttled, not debounced: under steady traffic a debounce that restarts on every hit would never write.
+let saveTimer = null, writing = false;
 function save() {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => {
-    // atomic write: a crash mid-write can't corrupt db.json
-    const tmp = DB_FILE + '.tmp';
-    fs.writeFile(tmp, JSON.stringify(db), err => { if (!err) fs.rename(tmp, DB_FILE, () => {}); });
-  }, 500);
+  if (saveTimer) return;
+  saveTimer = setTimeout(flush, 2000);
 }
+function flush() {
+  saveTimer = null;
+  if (writing) return save(); // one write in flight at a time, so renames can't land out of order
+  writing = true;
+  // atomic write: a crash mid-write can't corrupt db.json
+  const tmp = DB_FILE + '.tmp';
+  fs.writeFile(tmp, JSON.stringify(db), { mode: 0o600 }, err => {
+    if (err) { writing = false; return console.error('save failed', err.code); }
+    fs.rename(tmp, DB_FILE, () => { writing = false; });
+  });
+}
+function flushSync() {
+  clearTimeout(saveTimer); saveTimer = null;
+  try { fs.writeFileSync(DB_FILE + '.tmp', JSON.stringify(db), { mode: 0o600 }); fs.renameSync(DB_FILE + '.tmp', DB_FILE); } catch {}
+}
+for (const sig of ['SIGINT', 'SIGTERM']) process.on(sig, () => { flushSync(); process.exit(0); });
 
 // ================= auth =================
 // Random server secret (not derived from the password, so a leaked cookie can't be used to crack it).
@@ -132,8 +155,13 @@ function loginBlocked(ip) {
   if (f && now - f.t > LOCK_MS) fails.delete(ip);
   return (fails.get(ip)?.n || 0) >= LOCK_AFTER || globalFails.n >= GLOBAL_MAX;
 }
+// Sweep expired entries: otherwise an IP that never comes back stays in the map forever.
+setInterval(() => {
+  const now = Date.now();
+  for (const [ip, f] of fails) if (now - f.t > LOCK_MS) fails.delete(ip);
+}, LOCK_MS).unref();
 function recordFail(ip) {
-  if (fails.size > 10000) fails.clear(); // memory cap
+  if (fails.size > 10000) fails.clear(); // hard cap under a flood
   const f = fails.get(ip) || { n: 0, t: 0 };
   fails.set(ip, { n: f.n + 1, t: Date.now() });
   globalFails.n++;
@@ -155,6 +183,36 @@ function sourceOf(req) {
   return 'Direct / unknown';
 }
 const MAX_SOURCES = 200; // stops forged Referers from bloating db.json
+const bump = (m, k, by = 1) => { m[k] = (m[k] || 0) + by; };
+function bumpCapped(m, k, cap) {
+  if (k in m || Object.keys(m).length < cap) bump(m, k); else bump(m, 'Other');
+}
+
+// Time series for the analytics page. Hours are kept 90 days, days ~13 months.
+const HOUR_MS = 36e5, KEEP_HOURS = 90 * 24, KEEP_DAYS = 400;
+const dayKey = t => new Date(t).toISOString().slice(0, 10); // UTC
+// Unique visitors: a salted hash of IP+UA, held in memory for the current UTC day only.
+// The salt rotates daily and is never stored, so nothing written to disk identifies anyone.
+let uniq = { day: '', salt: null, seen: new Set() };
+function recordHit(g, src, req, bytes) {
+  const now = Date.now(), day = dayKey(now), st = db.stats;
+  if (uniq.day !== day) { uniq = { day, salt: crypto.randomBytes(16), seen: new Set() }; pruneStats(now); }
+  const d = st.days[day] || (st.days[day] = { n: 0, bytes: 0, u: 0, src: Object.create(null), gifs: Object.create(null) });
+  d.n++; d.bytes += bytes;
+  bumpCapped(d.src, src, MAX_SOURCES);
+  bump(d.gifs, g.id);
+  if (uniq.seen.size < 200_000) {
+    const h = crypto.createHash('sha256').update(uniq.salt).update(req.ip || '').update('\0')
+      .update(req.headers['user-agent'] || '').digest('base64url').slice(0, 16);
+    if (!uniq.seen.has(h)) { uniq.seen.add(h); d.u = uniq.seen.size; }
+  }
+  bump(st.hours, String(Math.floor(now / HOUR_MS)));
+}
+function pruneStats(now) {
+  const minHour = Math.floor(now / HOUR_MS) - KEEP_HOURS, minDay = dayKey(now - KEEP_DAYS * 864e5);
+  for (const k in db.stats.hours) if (Number(k) < minHour) delete db.stats.hours[k];
+  for (const k in db.stats.days) if (k < minDay) delete db.stats.days[k];
+}
 
 // ================= app =================
 const app = express();
@@ -181,43 +239,97 @@ app.use((req, res, next) => {
       "frame-ancestors 'none'",
     ].join('; '),
   });
-  if (req.secure) res.set('Strict-Transport-Security', 'max-age=31536000');
+  if (isSecure(req)) res.set('Strict-Transport-Security', 'max-age=31536000');
   next();
 });
 app.use(sameOrigin);
 
+// ---- in-memory assets: read once, precompressed, served with ETags (no disk I/O per request) ----
+const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8' };
+function loadAsset(file) {
+  const raw = fs.readFileSync(file);
+  return {
+    type: TYPES[path.extname(file)] || 'application/octet-stream', raw,
+    br: zlib.brotliCompressSync(raw, { params: { [zlib.constants.BROTLI_PARAM_QUALITY]: 11, [zlib.constants.BROTLI_PARAM_SIZE_HINT]: raw.length } }),
+    gz: zlib.gzipSync(raw, { level: 9 }),
+    etag: '"' + crypto.createHash('sha256').update(raw).digest('base64url').slice(0, 22) + '"',
+  };
+}
+function sendAsset(req, res, a, cacheControl) {
+  res.set({ 'Content-Type': a.type, 'Cache-Control': cacheControl, ETag: a.etag, Vary: 'Accept-Encoding' });
+  if (req.headers['if-none-match'] === a.etag) return res.status(304).end();
+  const ae = req.headers['accept-encoding'] || '';
+  const [body, enc] = /\bbr\b/.test(ae) ? [a.br, 'br'] : /\bgzip\b/.test(ae) ? [a.gz, 'gzip'] : [a.raw, null];
+  if (enc) res.set('Content-Encoding', enc);
+  res.set('Content-Length', body.length);
+  res.status(200).end(req.method === 'HEAD' ? undefined : body);
+}
+const assetDir = dir => Object.fromEntries(fs.readdirSync(dir).filter(f => /^[\w.-]+\.(js|html|css)$/.test(f))
+  .map(f => [f, loadAsset(path.join(dir, f))]));
+const STATIC = assetDir(path.join(__dirname, 'static'));
+const ADMIN = assetDir(path.join(__dirname, 'public'));
+const HOME = loadAsset(path.join(__dirname, 'home.html'));
+const LOGIN = loadAsset(path.join(__dirname, 'login.html'));
+
+// GIF bytes cache: LRU by insertion order, bounded by total size.
+const GIF_CACHE_MAX = (Number(process.env.GIF_CACHE_MB) || 256) * 1048576;
+const gifCache = new Map(); let gifCacheBytes = 0;
+async function gifBytes(id) {
+  let e = gifCache.get(id);
+  if (e) { gifCache.delete(id); gifCache.set(id, e); return e; } // mark most recently used
+  const buf = await fs.promises.readFile(path.join(GIF_DIR, id + '.gif'));
+  e = { buf, etag: '"' + crypto.createHash('sha1').update(buf).digest('base64url') + '"' };
+  if (buf.length <= GIF_CACHE_MAX / 4) {
+    gifCache.set(id, e); gifCacheBytes += buf.length;
+    for (const [k, v] of gifCache) { if (gifCacheBytes <= GIF_CACHE_MAX) break; gifCache.delete(k); gifCacheBytes -= v.buf.length; }
+  }
+  return e;
+}
+function uncacheGif(id) { const e = gifCache.get(id); if (e) { gifCache.delete(id); gifCacheBytes -= e.buf.length; } }
+
 // ---- public: the gifs ----
-app.get('/g/:file', (req, res) => {
+app.get('/g/:file', async (req, res, next) => {
   const m = /^([a-f0-9]+)\.gif$/.exec(req.params.file);
   const g = m && getGif(m[1]);
   if (!g) return res.status(404).type('text/plain').send('Not found');
+  let e;
+  try { e = await gifBytes(g.id); } catch { return res.status(404).type('text/plain').send('Not found'); }
+  if (!getGif(g.id)) return res.status(404).type('text/plain').send('Not found'); // deleted meanwhile
   res.set({
+    'Content-Type': 'image/gif',
     'Cache-Control': 'public, max-age=300',
+    ETag: e.etag,
     'Access-Control-Allow-Origin': '*',          // embeddable anywhere
     'Cross-Origin-Resource-Policy': 'cross-origin',
     'Content-Security-Policy': "default-src 'none'; sandbox",
   });
-  const file = path.join(GIF_DIR, g.id + '.gif');
-  // previews in the panel don't count, but only when they really come from a signed-in admin
-  if (!(req.query.admin !== undefined && loggedIn(req))) {
-    const src = sourceOf(req);
+  const notModified = req.headers['if-none-match'] === e.etag;
+  // previews in the panel don't count (only when they really come from a signed-in admin), nor do HEAD probes
+  if (req.method === 'GET' && !(req.query.admin !== undefined && loggedIn(req))) {
+    const src = sourceOf(req), now = Date.now();
     g.views = (g.views || 0) + 1;
     if (!g.sources || Object.getPrototypeOf(g.sources) !== null) g.sources = Object.assign(Object.create(null), g.sources);
-    if (src in g.sources || Object.keys(g.sources).length < MAX_SOURCES) g.sources[src] = (g.sources[src] || 0) + 1;
-    else g.sources.Other = (g.sources.Other || 0) + 1;
-    g.lastViewed = Date.now();
-    g.recent = [{ t: Date.now(), src, ua: (req.headers['user-agent'] || '').slice(0, 200) }, ...(g.recent || [])].slice(0, 50);
+    bumpCapped(g.sources, src, MAX_SOURCES);
+    g.lastViewed = now;
+    (g.recent ||= []).unshift({ t: now, src, ua: (req.headers['user-agent'] || '').slice(0, 200) });
+    if (g.recent.length > 50) g.recent.length = 50;
+    recordHit(g, src, req, notModified ? 0 : e.buf.length);
     save();
   }
-  res.type('image/gif').sendFile(file, { dotfiles: 'deny' });
+  if (notModified) return res.status(304).end();
+  res.set('Content-Length', e.buf.length);
+  res.end(req.method === 'HEAD' ? undefined : e.buf);
 });
 
-app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'home.html')));
+app.get('/', (req, res) => sendAsset(req, res, HOME, 'public, max-age=3600'));
 app.get('/robots.txt', (req, res) => res.type('text/plain').send('User-agent: *\nDisallow: /admin\nDisallow: /login\n'));
-app.use('/static', express.static(path.join(__dirname, 'static'), { maxAge: '7d', index: false }));
+app.get('/static/:f', (req, res, next) => {
+  const a = Object.hasOwn(STATIC, req.params.f) && STATIC[req.params.f];
+  a ? sendAsset(req, res, a, 'public, max-age=604800') : next();
+});
 
 // ---- login / logout ----
-app.get('/login', (req, res) => loggedIn(req) ? res.redirect('/admin/') : res.sendFile(path.join(__dirname, 'login.html')));
+app.get('/login', (req, res) => loggedIn(req) ? res.redirect('/admin/') : sendAsset(req, res, LOGIN, 'no-store'));
 app.post('/login', express.urlencoded({ extended: false, limit: '4kb' }), async (req, res) => {
   const ip = req.ip;
   if (loginBlocked(ip)) return res.redirect('/login?e=locked');
@@ -237,8 +349,12 @@ app.post('/login', express.urlencoded({ extended: false, limit: '4kb' }), async 
 app.post('/logout', (req, res) => { res.clearCookie(cookieName(req), cookieOpts(req)); res.redirect('/login'); });
 
 // ---- admin panel ----
-app.use('/admin', auth, (req, res, next) => { res.set('Cache-Control', 'no-store'); next(); },
-  express.static(path.join(__dirname, 'public'), { index: 'index.html' }));
+app.get('/admin', (req, res, next) => req.path.endsWith('/') ? next() : res.redirect(301, '/admin/'));
+app.get('/admin/:f?', auth, (req, res, next) => {
+  const f = req.params.f || 'index.html';
+  const a = Object.hasOwn(ADMIN, f) && ADMIN[f];
+  a ? sendAsset(req, res, a, 'private, no-cache') : next();
+});
 
 // ---- admin API ----
 const upload = multer({
@@ -293,8 +409,34 @@ app.delete('/api/gifs/:id', auth, (req, res) => {
   const g = getGif(req.params.id);
   if (!g) return res.sendStatus(404);
   fs.rm(path.join(GIF_DIR, g.id + '.gif'), () => {});
+  uncacheGif(g.id);
   delete db.gifs[g.id];
   save(); res.sendStatus(204);
+});
+
+app.get('/api/analytics', auth, (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const span = [7, 30, 90, 365].includes(Number(req.query.days)) ? Number(req.query.days) : 30;
+  const now = Date.now(), DAY = 864e5;
+  const days = [], src = Object.create(null), perGif = Object.create(null);
+  let prev = { n: 0, bytes: 0, u: 0 };
+  for (let i = 2 * span - 1; i >= 0; i--) {
+    const k = dayKey(now - i * DAY), d = db.stats.days[k];
+    if (i >= span) { if (d) { prev.n += d.n; prev.bytes += d.bytes; prev.u += d.u; } continue; }
+    days.push({ d: k, n: d?.n || 0, bytes: d?.bytes || 0, u: d?.u || 0 });
+    if (d) { for (const s in d.src) bump(src, s, d.src[s]); for (const id in d.gifs) bump(perGif, id, d.gifs[id]); }
+  }
+  const h0 = Math.floor(now / HOUR_MS) - Math.min(span * 24, KEEP_HOURS) + 1;
+  const hours = [];
+  for (const k in db.stats.hours) if (Number(k) >= h0) hours.push([Number(k), db.stats.hours[k]]);
+  const all = Object.values(db.gifs);
+  res.json({
+    now, span, days, prev, hours,
+    sources: Object.entries(src).sort((a, b) => b[1] - a[1]),
+    top: Object.entries(perGif).sort((a, b) => b[1] - a[1]).slice(0, 15)
+      .map(([id, n]) => { const g = getGif(id); return { id, n, name: g ? g.name : '(deleted)', url: g ? `${PUBLIC_URL}/g/${id}.gif` : null }; }),
+    lifetime: { views: all.reduce((a, g) => a + (g.views || 0), 0), gifs: all.length, storage: all.reduce((a, g) => a + g.size, 0) },
+  });
 });
 
 // ---- errors: never leak stack traces ----

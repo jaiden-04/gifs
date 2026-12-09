@@ -38,3 +38,13 @@ Note: Discord caches images through its media proxy, so stats count proxy fetche
 - **Stats:** each GIF tracks at most 200 sources (anything beyond goes into "Other"), so forged Referers can't bloat the database.
 - **Proxy:** `X-Forwarded-For` is only trusted from loopback/private addresses (`TRUST_PROXY`). If your reverse proxy reaches the app from a public IP, set `TRUST_PROXY` to that IP. Don't expose the app port directly to the internet; only the proxy should reach it.
 - **Data:** `data/session.key` signs the login cookies. Keep `data/` private, and delete the key to sign everyone out.
+
+## Analytics
+
+`/admin/analytics.html` (the **Analytics** item in the nav rail) shows loads, unique visitors and data served per day (UTC), the last 48 hours by hour, a weekday × hour heatmap, where loads come from, and the top GIFs. Hourly data is kept 90 days, daily data about 13 months.
+
+Unique visitors are counted with a salted hash of IP + user agent that exists in memory only. The salt changes every UTC day and is never written to disk, so `db.json` holds counts and nothing that identifies anyone.
+
+## Performance
+
+GIFs, pages and the M3 bundle are served from memory with ETags. Pages and scripts are Brotli/gzip-compressed once at startup, so startup takes a few seconds. `GIF_CACHE_MB` (default 256) caps the memory used for cached GIFs. Changes to `public/`, `static/`, `home.html` or `login.html` need a restart.
