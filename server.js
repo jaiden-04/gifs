@@ -27,7 +27,19 @@ const PUBLIC_ORIGIN = new URL(PUBLIC_URL).origin;
 // Which proxies may set X-Forwarded-For. Default: only local/private-network proxies
 // (Caddy/nginx on the same box or Docker network, cloudflared). Never "true": that lets
 // anyone forge their IP and dodge the login lockout.
-const TRUST_PROXY = process.env.TRUST_PROXY || 'loopback, linklocal, uniquelocal';
+// ---- Cloudflare (optional) ----
+// Published at https://www.cloudflare.com/ips/ : the only addresses allowed to tell us the visitor's IP
+// when Cloudflare connects straight to this server (proxied DNS record, no tunnel).
+const CF_IPS = ['173.245.48.0/20', '103.21.244.0/22', '103.22.200.0/22', '103.31.4.0/22', '141.101.64.0/18',
+  '108.162.192.0/18', '190.93.240.0/20', '188.114.96.0/20', '197.234.240.0/22', '198.41.128.0/17', '162.158.0.0/15',
+  '104.16.0.0/13', '104.24.0.0/14', '172.64.0.0/13', '131.0.72.0/22', '2400:cb00::/32', '2606:4700::/32',
+  '2803:f800::/32', '2405:b500::/32', '2405:8100::/32', '2a06:98c0::/29', '2c0f:f248::/32'];
+const CF_ENABLED = /^(1|true|yes)$/i.test(process.env.CLOUDFLARE || '');
+const CF_ZONE_ID = process.env.CF_ZONE_ID || '';
+const CF_API_TOKEN = process.env.CF_API_TOKEN || '';
+// How long Cloudflare's edge keeps a GIF. Browsers/Discord still get max-age=300.
+const CF_EDGE_TTL = Math.min(Math.max(Number(process.env.CF_EDGE_TTL) || 86400, 60), 31536000);
+const TRUST_PROXY = process.env.TRUST_PROXY || ['loopback', 'linklocal', 'uniquelocal', ...(CF_ENABLED ? CF_IPS : [])].join(', ');
 
 {
   const problem =
@@ -36,8 +48,13 @@ const TRUST_PROXY = process.env.TRUST_PROXY || 'loopback, linklocal, uniquelocal
     ADMIN_PASS === 'changeme' ? 'ADMIN_PASS is still "changeme"' :
     ADMIN_PASS.length < 12 ? `ADMIN_PASS is only ${ADMIN_PASS.length} characters as read (needs 12+). ` +
       'If it contains #, wrap it in single quotes in .env, since # starts a comment' : '';
-  if (problem) {
-    console.error(`Refusing to start: ${problem}.`);
+  const cfProblem =
+    (CF_ZONE_ID || CF_API_TOKEN) && !CF_ENABLED ? 'CF_ZONE_ID/CF_API_TOKEN are set but CLOUDFLARE is not "true"' :
+    CF_ENABLED && !/^[a-f0-9]{32}$/.test(CF_ZONE_ID) ? 'CLOUDFLARE=true needs CF_ZONE_ID (32 hex characters, from the zone Overview page)' :
+    CF_ENABLED && !/^[\w-]{30,}$/.test(CF_API_TOKEN) ? 'CLOUDFLARE=true needs CF_API_TOKEN (an API token with Zone > Cache Purge)' : '';
+  if (problem || cfProblem) {
+
+    console.error(`Refusing to start: ${problem || cfProblem}.`);
     console.error(envLoaded ? `(read ${ENV_FILE})` : `(no .env found at ${ENV_FILE}, and not set in the environment either)`);
     process.exit(1);
   }
@@ -124,6 +141,7 @@ const cookieName = req => isSecure(req) ? COOKIE_SECURE : COOKIE_PLAIN;
 const cookieOpts = req => ({ httpOnly: true, sameSite: 'lax', secure: isSecure(req), path: '/' });
 function auth(req, res, next) {
   if (loggedIn(req)) return next();
+  res.set('Cache-Control', 'no-store');
   if (req.originalUrl.startsWith('/api/')) return res.status(401).json({ error: 'login required' });
   res.redirect('/login');
 }
@@ -287,6 +305,36 @@ async function gifBytes(id) {
 }
 function uncacheGif(id) { const e = gifCache.get(id); if (e) { gifCache.delete(id); gifCacheBytes -= e.buf.length; } }
 
+// Purge deleted GIFs from Cloudflare. Batched (30 URLs per call is the API limit), retried with backoff,
+// and never blocks the request that triggered it. The token is only ever sent to api.cloudflare.com.
+const purgeQueue = new Set(); let purgeTimer = null, purgeTries = 0;
+function purgeEdge(id) {
+  if (!CF_ENABLED) return;
+  const u = `${PUBLIC_URL}/g/${id}.gif`;
+  purgeQueue.add(u); purgeQueue.add(u + '?admin');
+  if (!purgeTimer) purgeTimer = setTimeout(runPurge, 1000);
+}
+async function runPurge() {
+  purgeTimer = null;
+  const files = [...purgeQueue].slice(0, 30);
+  if (!files.length) return;
+  try {
+    const r = await fetch(`https://api.cloudflare.com/client/v4/zones/${CF_ZONE_ID}/purge_cache`, {
+      method: 'POST', redirect: 'error', signal: AbortSignal.timeout(10e3),
+      headers: { Authorization: `Bearer ${CF_API_TOKEN}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ files }),
+    });
+    const body = await r.json().catch(() => ({}));
+    if (!r.ok || !body.success) throw new Error(`HTTP ${r.status} ${(body.errors || []).map(e => e.code + ' ' + e.message).join('; ').slice(0, 200)}`);
+    files.forEach(f => purgeQueue.delete(f)); purgeTries = 0;
+  } catch (e) {
+    purgeTries++;
+    console.error(`Cloudflare purge failed (attempt ${purgeTries}): ${e.message}`);
+    if (purgeTries >= 8) { console.error('Giving up on purge for:', files.join(' ')); files.forEach(f => purgeQueue.delete(f)); purgeTries = 0; }
+  }
+  if (purgeQueue.size) purgeTimer = setTimeout(runPurge, purgeTries ? Math.min(2 ** purgeTries * 1000, 300e3) : 250);
+}
+
 // ---- public: the gifs ----
 app.get('/g/:file', async (req, res, next) => {
   const m = /^([a-f0-9]+)\.gif$/.exec(req.params.file);
@@ -297,12 +345,16 @@ app.get('/g/:file', async (req, res, next) => {
   if (!getGif(g.id)) return res.status(404).type('text/plain').send('Not found'); // deleted meanwhile
   res.set({
     'Content-Type': 'image/gif',
-    'Cache-Control': 'public, max-age=300',
+    // Admin previews (?admin) are never stored at the edge; everything else may be.
+    'Cache-Control': req.query.admin !== undefined ? 'private, no-store' : 'public, max-age=300',
     ETag: e.etag,
     'Access-Control-Allow-Origin': '*',          // embeddable anywhere
     'Cross-Origin-Resource-Policy': 'cross-origin',
     'Content-Security-Policy': "default-src 'none'; sandbox",
   });
+  // Cloudflare-only header: long edge TTL, purged on delete. Other caches never see it.
+  if (CF_ENABLED && req.query.admin === undefined && !Object.keys(req.query).length)
+    res.set('Cloudflare-CDN-Cache-Control', `public, max-age=${CF_EDGE_TTL}`);
   const notModified = req.headers['if-none-match'] === e.etag;
   // previews in the panel don't count (only when they really come from a signed-in admin), nor do HEAD probes
   if (req.method === 'GET' && !(req.query.admin !== undefined && loggedIn(req))) {
@@ -410,6 +462,7 @@ app.delete('/api/gifs/:id', auth, (req, res) => {
   if (!g) return res.sendStatus(404);
   fs.rm(path.join(GIF_DIR, g.id + '.gif'), () => {});
   uncacheGif(g.id);
+  purgeEdge(g.id);
   delete db.gifs[g.id];
   save(); res.sendStatus(204);
 });
@@ -435,6 +488,7 @@ app.get('/api/analytics', auth, (req, res) => {
     sources: Object.entries(src).sort((a, b) => b[1] - a[1]),
     top: Object.entries(perGif).sort((a, b) => b[1] - a[1]).slice(0, 15)
       .map(([id, n]) => { const g = getGif(id); return { id, n, name: g ? g.name : '(deleted)', url: g ? `${PUBLIC_URL}/g/${id}.gif` : null }; }),
+    edgeCache: CF_ENABLED,
     lifetime: { views: all.reduce((a, g) => a + (g.views || 0), 0), gifs: all.length, storage: all.reduce((a, g) => a + g.size, 0) },
   });
 });

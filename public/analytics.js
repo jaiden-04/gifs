@@ -190,7 +190,10 @@ function drawKpis() {
       `<div class="delta md-typescale-body-small">${fmt(data.lifetime.gifs)} GIFs · ${bytes(data.lifetime.storage)} stored</div>`, 1);
 }
 
-function drawAll() { if (!data) return; drawKpis(); drawTimeSeries(); drawHours(); drawHeat(); drawSources(); drawTop(); }
+function drawNote() {
+  $('#edgeNote').hidden = !data.edgeCache;
+}
+function drawAll() { if (!data) return; drawNote(); drawKpis(); drawTimeSeries(); drawHours(); drawHeat(); drawSources(); drawTop(); }
 
 let ctl = null;
 async function load() {

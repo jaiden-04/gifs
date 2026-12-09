@@ -48,3 +48,28 @@ Unique visitors are counted with a salted hash of IP + user agent that exists in
 ## Performance
 
 GIFs, pages and the M3 bundle are served from memory with ETags. Pages and scripts are Brotli/gzip-compressed once at startup, so startup takes a few seconds. `GIF_CACHE_MB` (default 256) caps the memory used for cached GIFs. Changes to `public/`, `static/`, `home.html` or `login.html` need a restart.
+
+## Cloudflare caching
+
+With this on, Cloudflare's edge servers keep a copy of each GIF and serve it from near the viewer. When you delete a GIF, the server purges it from Cloudflare's cache right away, retrying if the API is down.
+
+**Trade-off:** loads served from Cloudflare's cache never reach this server, so view counts and analytics only count first loads and cache refreshes. The analytics page says so while this is on.
+
+1. **Proxy the domain.** In Cloudflare **DNS**, make sure the `gifs` record has the orange cloud on (Proxied). Cloudflare Tunnel also works.
+2. **Set SSL to Full (strict).** In **SSL/TLS → Overview**, choose *Full (strict)*. With a tunnel, the mode doesn't matter.
+3. **Create a purge-only API token.** Go to **My Profile → API Tokens → Create Token → Create Custom Token**:
+   - Permissions: **Zone → Cache Purge → Purge**. Nothing else.
+   - Zone Resources: **Include → Specific zone →** your domain.
+   - Optionally limit **Client IP Address Filtering** to your server's IP.
+4. **Copy the Zone ID** from the domain's **Overview** page (right column).
+5. **Add to `.env`** and restart:
+   ```
+   CLOUDFLARE=true
+   CF_ZONE_ID=<zone id>
+   CF_API_TOKEN=<token>
+   # optional: how long the edge keeps a GIF, in seconds (default 86400 = 1 day)
+   # CF_EDGE_TTL=86400
+   ```
+6. **Check it:** load a GIF twice, then look at the `cf-cache-status` response header. It should change from `MISS` to `HIT`.
+
+You don't need any Cache Rules. The server sends a `Cloudflare-CDN-Cache-Control` header that only Cloudflare reads. Browsers and Discord still re-check every 5 minutes, and admin pages, the API and admin previews are marked so they're never cached. With `CLOUDFLARE=true`, the server trusts Cloudflare's published IP ranges to report each visitor's real IP, so the login lockout keeps working per visitor. If those ranges ever change (https://www.cloudflare.com/ips/), update `CF_IPS` in `server.js`.

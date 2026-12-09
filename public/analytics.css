@@ -84,3 +84,6 @@
   .panel{padding:16px}
   .heat{grid-template-columns:28px repeat(24,minmax(0,1fr));gap:1px}
 }
+.note{display:flex;gap:12px;align-items:flex-start;padding:16px 20px;border-radius:16px;margin-top:8px;
+  background:var(--md-sys-color-secondary-container);color:var(--md-sys-color-on-secondary-container)}
+.note[hidden]{display:none}
